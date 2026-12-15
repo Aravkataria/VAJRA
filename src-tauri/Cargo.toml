@@ -1,6 +1,6 @@
 [package]
 name = "vajra-desktop"
-version = "2.4.0"
+version = "2.5.0"
 description = "VAJRA - Autonomous Cyber-Reasoning & Software Repair Desktop Application"
 authors = ["Arav Kataria", "VAJRA Security Team"]
 edition = "2021"

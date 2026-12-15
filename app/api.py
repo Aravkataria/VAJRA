@@ -81,7 +81,7 @@ IS_DEBUG = os.environ.get("VAJRA_DEBUG", "false").lower() in ("true", "1")
 app = FastAPI(
     title="VAJRA",
     description="Autonomous cyber-reasoning and software repair system",
-    version="0.2.0",
+    version="2.5.0",
     lifespan=lifespan,
     debug=IS_DEBUG,
 )
@@ -667,6 +667,9 @@ VAJRA_SECRET_KEY = os.environ.get("VAJRA_SECRET_KEY")
 VAJRA_REQUIRE_AUTH = os.environ.get("VAJRA_REQUIRE_AUTH", "false").lower() in ("true", "1")
 VAJRA_HF_SPACE_URL = os.environ.get("VAJRA_HF_SPACE_URL", "https://aravkataria-vajra-v2.hf.space")
 VAJRA_HF_ZEROGPU_URL = os.environ.get("VAJRA_HF_ZEROGPU_URL", "https://aravkataria-vajra.hf.space")
+VAJRA_HF_BACKUP_URL = os.environ.get("VAJRA_HF_BACKUP_URL", "")
+VAJRA_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+VAJRA_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder")
 
 
 # In-memory query cache for Render backend (10-minute TTL)
@@ -713,6 +716,8 @@ def _query_single_space_endpoint(
     except urllib.error.HTTPError as http_err:
         if http_err.code == 429:
             return {"reply": None, "rate_limited": True, "retry_after": 60, "error": "HTTP 429 Too Many Requests"}
+    except (urllib.error.URLError, TimeoutError, OSError) as net_err:
+        return {"reply": None, "rate_limited": False, "retry_after": 0, "error": str(net_err)}
     except Exception:
         pass
 
@@ -793,16 +798,59 @@ def _query_single_space_endpoint(
     return {"reply": None, "rate_limited": False, "retry_after": 0, "error": "No response"}
 
 
+def _is_valid_space_reply(res: Optional[Dict[str, Any]]) -> bool:
+    if not res or not res.get("reply"):
+        return False
+    reply_txt = str(res["reply"]).strip()
+    if not reply_txt:
+        return False
+    if reply_txt.startswith("[VAJRA ZeroGPU Engine"):
+        return False
+    if "[VAJRA_SYSTEM_BUSY_OVERFLOW]" in reply_txt:
+        return False
+    return True
+
+
+def _query_local_ollama_fallback(prompt: str, timeout: int = 20) -> Optional[str]:
+    """3rd-tier local backup net: query Ollama if running locally."""
+    import urllib.request
+
+    try:
+        url = f"{VAJRA_OLLAMA_URL.rstrip('/')}/api/chat"
+        payload = json.dumps({
+            "model": VAJRA_OLLAMA_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                msg = (data.get("message") or {}).get("content", "").strip()
+                if msg:
+                    return msg
+    except Exception:
+        pass
+    return None
+
+
 def query_vajra_fine_tuned_model(
     prompt: str,
     context_files: Optional[Dict[str, str]] = None,
     hf_token: Optional[str] = None,
     timeout: int = 45,
+    prefer_zerogpu: bool = False,
 ) -> Dict[str, Any]:
     """
-    Dual-Space Cascading Query Engine:
-    1. Primary: VAJRA_v2 Space (2 vCPU • 16 GB RAM) - 24/7 unlimited queries, 0 GPU quota.
-    2. Turbo Burst: vajra Space (ZeroGPU A100) - High-speed burst inference for overflow or deep audits.
+    3-Net Cascading Query Engine:
+    1. Primary (24/7 unlimited, 0 GPU quota): VAJRA_v2 Space (2 vCPU • 16 GB RAM).
+    2. Backup Burst (5-min/day ZeroGPU): vajra Space.
+    3. 3rd Backup Net: Optional VAJRA_HF_BACKUP_URL -> UltraLite / HF Router -> Local Ollama.
     """
     cache_key = prompt.lower().strip()
     now = time.time()
@@ -822,7 +870,7 @@ def query_vajra_fine_tuned_model(
     token = hf_token or os.environ.get("HF_TOKEN")
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "VAJRA-Cloud-Gateway/2.2",
+        "User-Agent": "VAJRA-Cloud-Gateway/2.5",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -830,37 +878,34 @@ def query_vajra_fine_tuned_model(
     if secret_key:
         headers["X-Vajra-Signature"] = secret_key
 
-    # 1. Primary Turbo Burst: ZeroGPU Space (vajra) - High-speed A10G / A100 GPU (<3s latency)
-    res_gpu = _query_single_space_endpoint(VAJRA_HF_ZEROGPU_URL, full_prompt, headers, timeout=25)
-    if res_gpu and res_gpu.get("reply") and not str(res_gpu.get("reply")).startswith("[VAJRA ZeroGPU Engine"):
-        if not res_gpu.get("tier"):
-            res_gpu["tier"] = "max"
-        if not res_gpu.get("model"):
-            res_gpu["model"] = "AravKataria/vajra-lora (ZeroGPU A10G Burst)"
-        if not context_files:
-            _backend_query_cache[cache_key] = (now, res_gpu["reply"])
-        return res_gpu
+    endpoints = [
+        ("2vcpu", VAJRA_HF_SPACE_URL, 60, "standard", "AravKataria/vajra-lora (7B 2 vCPU)"),
+        ("zerogpu", VAJRA_HF_ZEROGPU_URL, 25, "max", "AravKataria/vajra-lora (ZeroGPU Burst)"),
+    ]
+    if prefer_zerogpu:
+        endpoints = [endpoints[1], endpoints[0]]
+    if VAJRA_HF_BACKUP_URL.strip():
+        endpoints.append(("backup_space", VAJRA_HF_BACKUP_URL.strip(), 45, "standard", "VAJRA Backup Space"))
 
-    # 2. Resilient Fallback: 2 vCPU Space (VAJRA_v2) - 24/7 unlimited queries, 0 GPU quota
-    logger.info("ZeroGPU in standby or warming up; routing to 2 vCPU Space...")
-    res_vcpu = _query_single_space_endpoint(VAJRA_HF_SPACE_URL, full_prompt, headers, timeout=85)
-    if res_vcpu and res_vcpu.get("reply") and "[VAJRA_SYSTEM_BUSY_OVERFLOW]" in str(res_vcpu.get("reply")):
-        res_vcpu = {"reply": None, "rate_limited": False, "retry_after": 0, "error": "Both 2 vCPU and ZeroGPU spaces busy"}
-    if res_vcpu and res_vcpu.get("reply"):
-        if not res_vcpu.get("tier"):
-            res_vcpu["tier"] = "standard"
-        if not res_vcpu.get("model"):
-            res_vcpu["model"] = "AravKataria/vajra-lora (7B 2 vCPU)"
-        if not context_files:
-            _backend_query_cache[cache_key] = (now, res_vcpu["reply"])
-        return res_vcpu
+    last_rate_limited: Optional[Dict[str, Any]] = None
+    for net_name, base_url, ep_timeout, default_tier, default_model in endpoints:
+        res = _query_single_space_endpoint(base_url, full_prompt, headers, timeout=ep_timeout)
+        if _is_valid_space_reply(res):
+            if not res.get("tier"):
+                res["tier"] = default_tier
+            if not res.get("model"):
+                res["model"] = default_model
+            if not context_files:
+                _backend_query_cache[cache_key] = (now, res["reply"])
+            return res
+        if res and res.get("rate_limited") and last_rate_limited is None:
+            last_rate_limited = res
+        logger.info(f"HF Space '{net_name}' unavailable or busy; failing over to next backup net...")
 
-    if res_gpu and res_gpu.get("rate_limited"):
-        return res_gpu
-    if res_vcpu and res_vcpu.get("rate_limited"):
-        return res_vcpu
+    if last_rate_limited is not None:
+        return last_rate_limited
 
-    return {"reply": None, "rate_limited": False, "retry_after": 0, "error": "Both 2 vCPU and ZeroGPU spaces unresponsive"}
+    return {"reply": None, "rate_limited": False, "retry_after": 0, "error": "All HF Spaces unresponsive"}
 
 
 class ChatRequest(BaseModel):
@@ -911,6 +956,37 @@ async def chat_api(req: ChatRequest, request: Request):
                 "model": "VAJRA-Cyber-Reasoning",
             })
 
+    # Fast-path for simple greetings & system identity (instant <5ms UX without waiting on remote Spaces)
+    if not req.files:
+        clean_words = lowered.strip("!?., ")
+        if clean_words in {"hello", "hi", "hey", "greetings", "good morning", "good evening", "howdy", "ping", "help"}:
+            return JSONResponse({
+                "success": True,
+                "reply": (
+                    " **VAJRA Cyber-Reasoning System**\n\n"
+                    "Hello! I am **VAJRA**, an Autonomous Cyber-Reasoning and Software Security Intelligence System "
+                    "engineered and fine-tuned by **Arav Kataria**.\n\n"
+                    "How can I assist you with your codebase today?"
+                ),
+                "model": "VAJRA-Cyber-Reasoning",
+                "tier": "ultra_lite",
+                "shield": "Zero-Retention Verified",
+                "source": "instant-greeting",
+            })
+        if any(k in lowered for k in ["who are you", "what is vajra", "who created you", "who made you", "who built you"]):
+            return JSONResponse({
+                "success": True,
+                "reply": (
+                    " **VAJRA Cyber-Reasoning System**\n\n"
+                    "I am **VAJRA**, an Autonomous Cyber-Reasoning and Software Security Intelligence System engineered and fine-tuned by **Arav Kataria**.\n\n"
+                    "My neural reasoning weights are specialized on Qwen2.5-Coder-7B with custom LoRA adapters for autonomous vulnerability triage, zero-regression patch generation, and formal invariant verification."
+                ),
+                "model": "VAJRA-Cyber-Reasoning",
+                "tier": "ultra_lite",
+                "shield": "Zero-Retention Verified",
+                "source": "system-identity",
+            })
+
     # 0. Cascading Complexity Router:
     hf_token = req.hf_token or request.headers.get("X-HF-Token") or os.environ.get("HF_TOKEN")
     tier, tier_config, route_reason = route_query(prompt_clean, req.files, req.model)
@@ -930,8 +1006,11 @@ async def chat_api(req: ChatRequest, request: Request):
                 "source": "ultra-lite-model",
             })
 
-    # 1. Query live Fine-Tuned Model (AravKataria/vajra-lora) running on HF Spaces
-    model_res = await asyncio.to_thread(query_vajra_fine_tuned_model, prompt_clean, req.files, hf_token)
+    # 1. Query live Fine-Tuned Model (2 vCPU Primary -> ZeroGPU Backup -> 3rd Backup Net)
+    prefer_gpu = (tier == ModelTier.MAX and req.model == ModelTier.MAX.value)
+    model_res = await asyncio.to_thread(
+        query_vajra_fine_tuned_model, prompt_clean, req.files, hf_token, 45, prefer_gpu
+    )
     if model_res and model_res.get("reply"):
         tier_val = model_res.get("tier") or tier.value
         model_name = model_res.get("model") or "AravKataria/vajra-lora (Fine-Tuned Qwen2.5-Coder-7B)"
@@ -944,21 +1023,23 @@ async def chat_api(req: ChatRequest, request: Request):
             "source": "fine-tuned-model",
         })
 
+    # 3rd Backup Net: Ultra-Lite / HF Serverless Router -> Local Ollama when HF Spaces are busy/unavailable
+    ultra_engine = get_ultra_lite_engine()
+    emergency_reply = await asyncio.to_thread(ultra_engine.generate, prompt_clean, 1024, hf_token)
+    if not emergency_reply:
+        emergency_reply = await asyncio.to_thread(_query_local_ollama_fallback, prompt_clean)
+    if emergency_reply:
+        return JSONResponse({
+            "success": True,
+            "reply": emergency_reply,
+            "model": "VAJRA-Backup-Net (Ultra-Lite / Local Fallback)",
+            "tier": "backup_net",
+            "shield": "Quota-Protection Active",
+            "source": "backup-net-fallback",
+        })
+
     # If the upstream inference engine is rate limited or GPU quota exhausted:
     if model_res and model_res.get("rate_limited"):
-        # Attempt emergency Ultra-Lite fallback so user receives an answer instead of being blocked
-        ultra_engine = get_ultra_lite_engine()
-        emergency_reply = await asyncio.to_thread(ultra_engine.generate, prompt_clean)
-        if emergency_reply:
-            return JSONResponse({
-                "success": True,
-                "reply": emergency_reply,
-                "model": "VAJRA-Ultra-Lite (Automatic Quota Fallback)",
-                "tier": "ultra_lite_fallback",
-                "shield": "Quota-Protection Active",
-                "source": "ultra-lite-fallback",
-            })
-
         retry_sec = min(model_res.get("retry_after") or 30, 30)
 
         return JSONResponse({

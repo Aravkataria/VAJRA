@@ -21,7 +21,7 @@ import urllib.error
 import argparse
 from pathlib import Path
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 REPO_OWNER = "Aravkataria"
 REPO_NAME = "VAJRA"
 GITHUB_API_COMMITS = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/commits/main"
