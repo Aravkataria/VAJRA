@@ -106,7 +106,9 @@ class UltraLiteEngine:
                         max_new_tokens=max_tokens,
                         temperature=0.3,
                         top_p=0.9,
+                        repetition_penalty=1.08,
                         do_sample=True,
+                        eos_token_id=self._tokenizer.eos_token_id,
                         pad_token_id=self._tokenizer.eos_token_id,
                     )
                 in_len = inputs.input_ids.shape[1]
@@ -131,12 +133,21 @@ class UltraLiteEngine:
                 }
 
                 api_url = f"https://router.huggingface.co/hf-inference/models/{ULTRA_LITE_MODEL_ID}"
+                chatml_prompt = (
+                    "<|im_start|>system\n"
+                    "You are VAJRA Ultra-Lite, a fast technical and STEM assistant engineered by Arav Kataria. "
+                    "Provide complete, clear, and mathematically accurate explanations.<|im_end|>\n"
+                    f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                    "<|im_start|>assistant\n"
+                )
                 payload = json.dumps({
-                    "inputs": prompt,
+                    "inputs": chatml_prompt,
                     "parameters": {
                         "max_new_tokens": max_tokens,
                         "temperature": 0.3,
+                        "top_p": 0.9,
                         "return_full_text": False,
+                        "stop": ["<|im_end|>", "<|endoftext|>"],
                     },
                 }).encode("utf-8")
 
