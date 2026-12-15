@@ -941,8 +941,8 @@ def query_vajra_fine_tuned_model(
     # Build ordered backup net chain:
     # Default: 2 vCPU first (24/7 free, preserves 5-min/day ZeroGPU Blackwell quota) -> ZeroGPU -> optional 3rd Space
     endpoints = [
-        ("2vcpu", VAJRA_HF_SPACE_URL, 25, "standard", "AravKataria/vajra-lora (7B 2 vCPU)"),
-        ("zerogpu", VAJRA_HF_ZEROGPU_URL, 18, "max", "AravKataria/vajra-lora (ZeroGPU Burst)"),
+        ("2vcpu", VAJRA_HF_SPACE_URL, 60, "standard", "AravKataria/vajra-lora (7B 2 vCPU)"),
+        ("zerogpu", VAJRA_HF_ZEROGPU_URL, 25, "max", "AravKataria/vajra-lora (ZeroGPU Burst)"),
     ]
     if prefer_zerogpu:
         endpoints = [endpoints[1], endpoints[0]]

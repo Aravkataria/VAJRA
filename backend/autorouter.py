@@ -49,7 +49,7 @@ class VajraAutoRouter:
         r"release\s+notes?|changelog|version\s+\d+|who\s+won|score|price|pricing|"
         r"cost(\s+of)?|how\s+much(\s+is|\s+does|\s+cost)?|rates?|quote|buy|specs|"
         r"specifications?|benchmarks?|worth|ssd|gpu|cpu|ram|hardware|laptop|phone|"
-        r"weather|president|prime\s+minister|ceo\s+of|founded|who\s+is|who\s+was|"
+        r"weather|president|prime\s+minister|ceo\s+of|founded|"
         r"what\s+happened|when\s+was|documentation\s+for|official\s+docs|github\s+repo\s+of|"
         r"2024|2025|2026|newest|patch\s+notes|in\s+the\s+wild|"
         r"openai(\s+model)?|anthropic|claude|gemini|deepseek|llama\s+\d+|qwen|"

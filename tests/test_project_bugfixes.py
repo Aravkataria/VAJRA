@@ -116,3 +116,11 @@ def test_chat_greeting_is_instant():
         assert res.status_code == 200
         assert "VAJRA" in res.json()["reply"]
         assert elapsed < 2.0
+
+
+def test_autorouter_routes_general_who_is_to_rapid_lite():
+    from backend.autorouter import VajraAutoRouter, RouteArchetype, ComputeTier
+
+    decision = VajraAutoRouter.classify_intent("who is Leonhard Euler")
+    assert decision.archetype == RouteArchetype.RAPID_LITE
+    assert decision.target_tier == ComputeTier.ULTRA_LITE_CPU
