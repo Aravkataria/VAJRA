@@ -102,3 +102,17 @@ def test_autorouter_prefers_2vcpu_before_zerogpu_and_uses_3rd_backup(monkeypatch
         api_mod.VAJRA_HF_ZEROGPU_URL,
         "https://backup-net.example.hf.space",
     ]
+
+
+def test_chat_greeting_is_instant():
+    import time
+    from fastapi.testclient import TestClient
+    from app.api import app
+
+    with TestClient(app) as client:
+        t0 = time.perf_counter()
+        res = client.post("/api/chat", json={"prompt": "hi"})
+        elapsed = time.perf_counter() - t0
+        assert res.status_code == 200
+        assert "VAJRA" in res.json()["reply"]
+        assert elapsed < 2.0
