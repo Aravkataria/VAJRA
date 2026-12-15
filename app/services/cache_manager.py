@@ -31,6 +31,8 @@ class AnalysisCache:
     """
 
     def __init__(self, capacity: int = 1000):
+        if capacity < 1:
+            raise ValueError("Cache capacity must be at least 1")
         self._capacity = capacity
         self._lock = threading.Lock()
         # key -> {"data": Any, "workspace_id": Optional[str], "created_at": float}
@@ -113,6 +115,8 @@ class AnalysisCache:
                 ws = oldest_entry.get("workspace_id")
                 if ws and ws in self._workspace_keys:
                     self._workspace_keys[ws].discard(oldest_key)
+                    if not self._workspace_keys[ws]:
+                        del self._workspace_keys[ws]
 
     def invalidate_workspace(self, workspace_id: str) -> int:
         """
