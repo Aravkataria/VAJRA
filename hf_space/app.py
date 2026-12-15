@@ -578,18 +578,17 @@ def generate_ultra_lite_reply(prompt: str, context_files: Optional[Dict[str, str
             with torch.inference_mode():
                 ids = m.generate(
                     **inputs,
-                    max_new_tokens=180,
+                    max_new_tokens=512,
                     do_sample=False,
+                    repetition_penalty=1.08,
                     eos_token_id=tok.eos_token_id,
                     pad_token_id=tok.eos_token_id
                 )
             in_len = inputs.input_ids.shape[1]
             res = tok.decode(ids[0, in_len:], skip_special_tokens=True).strip()
             del inputs, ids
-            if res and not res.endswith(('.', '!', '?')):
-                last_p = max(res.rfind('.'), res.rfind('!'), res.rfind('?'))
-                if last_p > 20:
-                    res = res[:last_p + 1].strip()
+            if res and res.count("```") % 2 != 0:
+                res += "\n```"
             if res:
                 return scrub_output_secrets(res)
     except Exception as e:
@@ -1059,16 +1058,16 @@ def generate_vajra_reply(
             return scrub_output_secrets(lite_reply), "Qwen2.5-Coder-0.5B-Instruct (2 vCPU)", "rapid_lite"
 
     # 3. Dynamic Concurrency & Lock Arbitration
-    cpu_busy = inference_lock.locked()
-    if decision and VajraAutoRouter is not None:
-        target_tier = VajraAutoRouter.resolve_compute_tier(decision, cpu_busy=cpu_busy)
-        if target_tier == ComputeTier.ZEROGPU_BURST:
-            print(" [VAJRA AutoRouter] 2 vCPU busy -> AutoRouter preemptively dispatches to ZeroGPU Burst!")
-            return "[VAJRA_SYSTEM_BUSY_OVERFLOW]", "VAJRA-ZeroGPU-Burst", "overflow"
-
     acquired = inference_lock.acquire(blocking=True, timeout=2.0)
     if not acquired:
-        print(" [VAJRA v2] 2 vCPU busy with another task -> Overflowing to ZeroGPU!")
+        print(" [VAJRA v2] 2 vCPU busy with another task -> trying Ultra-Lite CPU fallback before ZeroGPU overflow...")
+        draft_in = f"{web_context}\n\n{clean_prompt}" if web_context else clean_prompt
+        lite_reply = generate_ultra_lite_reply(draft_in, context_files)
+        if lite_reply:
+            if web_sources:
+                lite_reply = ensure_citations_in_reply(lite_reply, web_sources)
+            return scrub_output_secrets(lite_reply), "Qwen2.5-Coder-0.5B-Instruct (2 vCPU Busy Fallback)", "standard"
+        print(" [VAJRA v2] Overflowing to ZeroGPU!")
         return "[VAJRA_SYSTEM_BUSY_OVERFLOW]", "VAJRA-ZeroGPU-Burst", "overflow"
 
     try:
@@ -1136,7 +1135,7 @@ def generate_vajra_reply(
                         sys_r += f"\n\n{web_context}"
                     payload = json.dumps({
                         "inputs": f"<|im_start|>system\n{sys_r}<|im_end|>\n<|im_start|>user\n{clean_prompt}<|im_end|>\n<|im_start|>assistant\n",
-                        "parameters": {"max_new_tokens": 280, "temperature": 0.2, "return_full_text": False}
+                        "parameters": {"max_new_tokens": 512, "temperature": 0.2, "return_full_text": False}
                     }).encode("utf-8")
                     req = urllib.request.Request(api_url, data=payload, headers=headers, method="POST")
                     with urllib.request.urlopen(req, timeout=20) as response:
@@ -1174,7 +1173,7 @@ def generate_vajra_reply(
         with torch.no_grad():
             generated_ids = model.generate(
                 **model_inputs,
-                max_new_tokens=190,
+                max_new_tokens=512,
                 temperature=0.2,
                 top_p=0.9,
                 repetition_penalty=1.1,
@@ -1374,7 +1373,7 @@ def gradio_generate(prompt: str):
         gen_kwargs = dict(
             **model_inputs,
             streamer=streamer,
-            max_new_tokens=190,
+            max_new_tokens=512,
             temperature=0.2,
             top_p=0.9,
             repetition_penalty=1.1,
