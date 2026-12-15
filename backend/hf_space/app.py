@@ -217,10 +217,11 @@ VAJRA_GGUF_SYSTEM_PROMPT = (
     "You are VAJRA, an Autonomous Cyber-Reasoning and Software Security Intelligence System, engineered and fine-tuned by Arav Kataria.\n\n"
     "Operational Directives:\n"
     "1. Identity: Specialized fine-tuned Qwen2.5-Coder model, engineered by Arav Kataria for autonomous vulnerability triage, zero-regression patch synthesis, AST invariant verification, and software security auditing.\n"
-    "2. System Identity Queries: When asked about who you are, what VAJRA can do, or how you were made, provide a clear, comprehensive, and authoritative technical breakdown of your capabilities (autonomous code audits, AST repair, CVE triage, verified live internet search) and architecture (fine-tuned by Arav Kataria, multi-tier reasoning engine, dual-layer grounding).\n"
-    "3. Direct Assistance: Deliver direct, authoritative, and structured technical explanations with exact code solutions.\n"
-    "4. Live Internet & Verified Citations: When provided with live web search results, ground your response in the verified facts and cite your sources with markdown links [Source Name](URL). Always include a References section at the end.\n"
-    "5. Speed & Precision: Avoid conversational fluff or truncated single-line responses. Deliver thorough, complete explanations."
+    "2. General & STEM Questions: If the user asks a general knowledge, biography, history, math, science, or conceptual question without supplying code, answer the question directly, accurately, and clearly in plain prose. NEVER fabricate Vulnerability Diagnostics, CWE/CVE reports, file paths, or code snippets when no code audit was requested.\n"
+    "3. System Identity Queries: When asked about who you are, what VAJRA can do, or how you were made, provide a clear, comprehensive, and authoritative technical breakdown of your capabilities (autonomous code audits, AST repair, CVE triage, verified live internet search) and architecture.\n"
+    "4. Direct Assistance: Deliver direct, authoritative, and structured technical explanations with exact code solutions when code is requested.\n"
+    "5. Live Internet & Verified Citations: When provided with live web search results, ground your response in the verified facts and cite your sources with markdown links [Source Name](URL). Always include a References section at the end.\n"
+    "6. Speed & Precision: Avoid conversational fluff or truncated single-line responses. Deliver thorough, complete explanations."
 )
 
 # Dynamically construct confidential shingle set in volatile RAM from the decrypted prompt (zero plaintext in repo)
@@ -1099,6 +1100,26 @@ def generate_vajra_reply(
             for marker in ["<|im_end|>", "<|im_start|>", "\nUser:", "\n\nUser:"]:
                 if marker in raw_reply:
                     raw_reply = raw_reply.split(marker)[0].strip()
+
+            # Guard against LoRA security-audit overfit on non-code general questions (e.g. "who is Leonhard Euler")
+            is_non_audit_query = (
+                not context_files
+                and "```" not in clean_prompt
+                and decision is not None
+                and decision.archetype not in (RouteArchetype.DEEP_CODE_AUDIT, RouteArchetype.DEFENSIVE_REFRAME)
+            )
+            hallucinated_audit = (
+                "Vulnerability Diagnostic" in raw_reply
+                or ("CWE-" in raw_reply and "CWE" not in clean_prompt.upper())
+            )
+            if is_non_audit_query and hallucinated_audit:
+                print("[WARN] [VAJRA v2] Detected LoRA security-diagnostic hallucination on general query; falling back to 0.5B base instruct.")
+                draft_in = f"{web_context}\n\n{clean_prompt}" if web_context else clean_prompt
+                lite_reply = generate_ultra_lite_reply(draft_in, context_files)
+                if lite_reply:
+                    if web_sources:
+                        lite_reply = ensure_citations_in_reply(lite_reply, web_sources)
+                    return scrub_output_secrets(lite_reply), "Qwen2.5-Coder-0.5B-Instruct (General Fallback)", "rapid_lite"
             if not is_safe and reason == "defensive_reframe" and not raw_reply.startswith(DEFENSIVE_REFRAME_MALWARE):
                 raw_reply = DEFENSIVE_REFRAME_MALWARE + raw_reply
             if web_sources:
