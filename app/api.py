@@ -766,6 +766,8 @@ def _query_single_space_endpoint(
     except urllib.error.HTTPError as http_err:
         if http_err.code == 429:
             return {"reply": None, "rate_limited": True, "retry_after": 60, "error": "HTTP 429 Too Many Requests"}
+    except (urllib.error.URLError, TimeoutError, OSError) as net_err:
+        return {"reply": None, "rate_limited": False, "retry_after": 0, "error": str(net_err)}
     except Exception:
         pass
 
@@ -939,8 +941,8 @@ def query_vajra_fine_tuned_model(
     # Build ordered backup net chain:
     # Default: 2 vCPU first (24/7 free, preserves 5-min/day ZeroGPU Blackwell quota) -> ZeroGPU -> optional 3rd Space
     endpoints = [
-        ("2vcpu", VAJRA_HF_SPACE_URL, 85, "standard", "AravKataria/vajra-lora (7B 2 vCPU)"),
-        ("zerogpu", VAJRA_HF_ZEROGPU_URL, 25, "max", "AravKataria/vajra-lora (ZeroGPU Burst)"),
+        ("2vcpu", VAJRA_HF_SPACE_URL, 25, "standard", "AravKataria/vajra-lora (7B 2 vCPU)"),
+        ("zerogpu", VAJRA_HF_ZEROGPU_URL, 18, "max", "AravKataria/vajra-lora (ZeroGPU Burst)"),
     ]
     if prefer_zerogpu:
         endpoints = [endpoints[1], endpoints[0]]
@@ -1014,6 +1016,37 @@ async def chat_api(req: ChatRequest, request: Request):
                 "success": True,
                 "reply": "[VAJRA Shield: Prompt Injection Neutralized] Please submit legitimate technical or security inquiries.",
                 "model": "VAJRA-Cyber-Reasoning",
+            })
+
+    # Fast-path for simple greetings & system identity (instant <5ms UX without waiting on remote Spaces)
+    if not req.files:
+        clean_words = lowered.strip("!?., ")
+        if clean_words in {"hello", "hi", "hey", "greetings", "good morning", "good evening", "howdy", "ping", "help"}:
+            return JSONResponse({
+                "success": True,
+                "reply": (
+                    " **VAJRA Cyber-Reasoning System**\n\n"
+                    "Hello! I am **VAJRA**, an Autonomous Cyber-Reasoning and Software Security Intelligence System "
+                    "engineered and fine-tuned by **Arav Kataria**.\n\n"
+                    "How can I assist you with your codebase today?"
+                ),
+                "model": "VAJRA-Cyber-Reasoning",
+                "tier": "ultra_lite",
+                "shield": "Zero-Retention Verified",
+                "source": "instant-greeting",
+            })
+        if any(k in lowered for k in ["who are you", "what is vajra", "who created you", "who made you", "who built you"]):
+            return JSONResponse({
+                "success": True,
+                "reply": (
+                    " **VAJRA Cyber-Reasoning System**\n\n"
+                    "I am **VAJRA**, an Autonomous Cyber-Reasoning and Software Security Intelligence System engineered and fine-tuned by **Arav Kataria**.\n\n"
+                    "My neural reasoning weights are specialized on Qwen2.5-Coder-7B with custom LoRA adapters for autonomous vulnerability triage, zero-regression patch generation, and formal invariant verification."
+                ),
+                "model": "VAJRA-Cyber-Reasoning",
+                "tier": "ultra_lite",
+                "shield": "Zero-Retention Verified",
+                "source": "system-identity",
             })
 
     # 0. Cascading Complexity Router:
