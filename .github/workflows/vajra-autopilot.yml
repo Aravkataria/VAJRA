@@ -1,11 +1,11 @@
 name: VAJRA Autopilot
 
 on:
+  push:
+    branches: [main]                 # Run when changes are pushed to main
   repository_dispatch:
     types: [vajra-idle-autopilot]  # Auto-triggered when backend detects zero traffic
   workflow_dispatch:               # Manual 1-click trigger in GitHub Actions
-  schedule:
-    - cron: '*/30 * * * *'        # Opportunistic check: runs when traffic is idle
 
 permissions:
   contents: write
@@ -22,25 +22,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      # [OK] Generate a genuine vajra-bot[bot] installation token using the App private key
+      # Attempt to generate a vajra-bot[bot] installation token if the GitHub App is installed;
+      # gracefully fall back to GITHUB_TOKEN without failing if the App is not installed.
       - name: Generate VAJRA Bot Token
         id: vajra-token
+        continue-on-error: true
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.VAJRA_APP_ID }}
           private-key: ${{ secrets.VAJRA_APP_PRIVATE_KEY }}
 
-      # [OK] Checkout again using the genuine bot token so git pushes are attributed to vajra-bot[bot]
+      # Re-checkout only when a genuine App bot token was issued
       - name: Re-checkout with Bot Token
+        if: steps.vajra-token.outputs.token != ''
         uses: actions/checkout@v4
         with:
           token: ${{ steps.vajra-token.outputs.token }}
           fetch-depth: 0
 
-      - name:  Run VAJRA Autonomous Contributor
+      - name: Run VAJRA Autonomous Contributor
         uses: ./
         with:
-          github_token: ${{ steps.vajra-token.outputs.token }}
+          github_token: ${{ steps.vajra-token.outputs.token || secrets.GITHUB_TOKEN }}
           autopilot: 'true'
           hf_token: ${{ secrets.HF_TOKEN }}
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
