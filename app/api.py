@@ -48,6 +48,8 @@ from app.storage.db import get_db
 from app.verification.verifier import build_default_verifier
 from app.models import ModelTier, route_query
 from app.models.ultra_lite_engine import get_ultra_lite_engine
+from app.observability import get_observability, log_event, trace_span
+from app.evals import run_all_evals
 
 # Application-level singletons
 model_manager = get_model_manager()
@@ -55,6 +57,9 @@ cache = get_cache()
 repo = RepositoryManager()
 patch_applier = PatchApplier()
 db = get_db()
+obs = get_observability()
+_eval_history: List[Dict[str, Any]] = []
+_eval_lock = threading.Lock()
 logger = logging.getLogger('vajra.api')
 
 
@@ -200,7 +205,52 @@ async def production_security_and_rate_limit(request: Request, call_next):
         _ip_request_history[client_ip].append(now)
         remaining = MAX_REQUESTS_PER_WINDOW - len(_ip_request_history[client_ip])
 
-    response: Response = await call_next(request)
+    trace_id = request.headers.get("X-Trace-Id") or uuid.uuid4().hex
+    req_start = time.perf_counter()
+    try:
+        response: Response = await call_next(request)
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
+        obs.increment(
+            "vajra_http_requests_total",
+            labels={"method": request.method, "path": path, "status": "500"},
+        )
+        obs.observe(
+            "vajra_http_request_duration_ms",
+            duration_ms,
+            labels={"method": request.method, "path": path},
+        )
+        obs.increment(
+            "vajra_http_errors_total",
+            labels={"method": request.method, "path": path, "status": "500"},
+        )
+        log_event(
+            "ERROR",
+            f"Unhandled exception in HTTP request: {type(exc).__name__}: {exc}",
+            logger_name="vajra.api",
+            trace_id=trace_id,
+            method=request.method,
+            path=path,
+        )
+        raise
+
+    duration_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
+
+    obs.increment(
+        "vajra_http_requests_total",
+        labels={"method": request.method, "path": path, "status": str(response.status_code)},
+    )
+    obs.observe(
+        "vajra_http_request_duration_ms",
+        duration_ms,
+        labels={"method": request.method, "path": path},
+    )
+    if response.status_code >= 500:
+        obs.increment(
+            "vajra_http_errors_total",
+            labels={"method": request.method, "path": path, "status": str(response.status_code)},
+        )
+    response.headers["X-Trace-Id"] = trace_id
 
     # Comprehensive Production Security Headers (OWASP Recommended)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -667,6 +717,9 @@ VAJRA_SECRET_KEY = os.environ.get("VAJRA_SECRET_KEY")
 VAJRA_REQUIRE_AUTH = os.environ.get("VAJRA_REQUIRE_AUTH", "false").lower() in ("true", "1")
 VAJRA_HF_SPACE_URL = os.environ.get("VAJRA_HF_SPACE_URL", "https://aravkataria-vajra-v2.hf.space")
 VAJRA_HF_ZEROGPU_URL = os.environ.get("VAJRA_HF_ZEROGPU_URL", "https://aravkataria-vajra.hf.space")
+VAJRA_HF_BACKUP_URL = os.environ.get("VAJRA_HF_BACKUP_URL", "")
+VAJRA_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+VAJRA_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder")
 
 
 # In-memory query cache for Render backend (10-minute TTL)
@@ -731,15 +784,25 @@ def _query_single_space_endpoint(
                         stream_req = urllib.request.Request(stream_url, headers=headers)
                         with urllib.request.urlopen(stream_req, timeout=timeout) as stream:
                             is_complete = False
+                            last_partial = ""
                             for raw_line in stream:
                                 line = raw_line.decode("utf-8", errors="replace").strip()
                                 if line.startswith("event: complete"):
                                     is_complete = True
-                                elif is_complete and line.startswith("data:"):
-                                    res_arr = json.loads(line[5:].strip())
+                                elif line.startswith("event: error"):
+                                    is_complete = False
+                                elif line.startswith("data:"):
+                                    try:
+                                        res_arr = json.loads(line[5:].strip())
+                                    except Exception:
+                                        continue
                                     if res_arr and len(res_arr) > 0 and res_arr[0]:
                                         ans = str(res_arr[0]).strip()
-                                        return {"reply": ans, "rate_limited": False, "retry_after": 0, "error": None}
+                                        if is_complete:
+                                            return {"reply": ans, "rate_limited": False, "retry_after": 0, "error": None}
+                                        last_partial = ans
+                            if last_partial:
+                                return {"reply": last_partial, "rate_limited": False, "retry_after": 0, "error": None}
         except urllib.error.HTTPError as http_err:
             if http_err.code == 429:
                 return {"reply": None, "rate_limited": True, "retry_after": 60, "error": "HTTP 429 Too Many Requests"}
@@ -793,16 +856,59 @@ def _query_single_space_endpoint(
     return {"reply": None, "rate_limited": False, "retry_after": 0, "error": "No response"}
 
 
+def _is_valid_space_reply(res: Optional[Dict[str, Any]]) -> bool:
+    if not res or not res.get("reply"):
+        return False
+    reply_txt = str(res["reply"]).strip()
+    if not reply_txt:
+        return False
+    if reply_txt.startswith("[VAJRA ZeroGPU Engine"):
+        return False
+    if "[VAJRA_SYSTEM_BUSY_OVERFLOW]" in reply_txt:
+        return False
+    return True
+
+
+def _query_local_ollama_fallback(prompt: str, timeout: int = 20) -> Optional[str]:
+    """3rd-tier local backup net: query Ollama if running locally."""
+    import urllib.request
+
+    try:
+        url = f"{VAJRA_OLLAMA_URL.rstrip('/')}/api/chat"
+        payload = json.dumps({
+            "model": VAJRA_OLLAMA_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                msg = (data.get("message") or {}).get("content", "").strip()
+                if msg:
+                    return msg
+    except Exception:
+        pass
+    return None
+
+
 def query_vajra_fine_tuned_model(
     prompt: str,
     context_files: Optional[Dict[str, str]] = None,
     hf_token: Optional[str] = None,
     timeout: int = 45,
+    prefer_zerogpu: bool = False,
 ) -> Dict[str, Any]:
     """
-    Dual-Space Cascading Query Engine:
-    1. Primary: VAJRA_v2 Space (2 vCPU • 16 GB RAM) - 24/7 unlimited queries, 0 GPU quota.
-    2. Turbo Burst: vajra Space (ZeroGPU A100) - High-speed burst inference for overflow or deep audits.
+    3-Net Cascading Query Engine:
+    1. Primary (24/7 unlimited, 0 GPU quota): VAJRA_v2 Space (2 vCPU • 16 GB RAM).
+    2. Backup Burst (5-min/day RTX Pro 6000 Blackwell ZeroGPU): vajra Space.
+    3. 3rd Backup Net: Optional VAJRA_HF_BACKUP_URL -> UltraLite / HF Router -> Local Ollama.
     """
     cache_key = prompt.lower().strip()
     now = time.time()
@@ -830,37 +936,36 @@ def query_vajra_fine_tuned_model(
     if secret_key:
         headers["X-Vajra-Signature"] = secret_key
 
-    # 1. Primary Turbo Burst: ZeroGPU Space (vajra) - High-speed A10G / A100 GPU (<3s latency)
-    res_gpu = _query_single_space_endpoint(VAJRA_HF_ZEROGPU_URL, full_prompt, headers, timeout=25)
-    if res_gpu and res_gpu.get("reply") and not str(res_gpu.get("reply")).startswith("[VAJRA ZeroGPU Engine"):
-        if not res_gpu.get("tier"):
-            res_gpu["tier"] = "max"
-        if not res_gpu.get("model"):
-            res_gpu["model"] = "AravKataria/vajra-lora (ZeroGPU A10G Burst)"
-        if not context_files:
-            _backend_query_cache[cache_key] = (now, res_gpu["reply"])
-        return res_gpu
+    # Build ordered backup net chain:
+    # Default: 2 vCPU first (24/7 free, preserves 5-min/day ZeroGPU Blackwell quota) -> ZeroGPU -> optional 3rd Space
+    endpoints = [
+        ("2vcpu", VAJRA_HF_SPACE_URL, 85, "standard", "AravKataria/vajra-lora (7B 2 vCPU)"),
+        ("zerogpu", VAJRA_HF_ZEROGPU_URL, 25, "max", "AravKataria/vajra-lora (ZeroGPU Burst)"),
+    ]
+    if prefer_zerogpu:
+        endpoints = [endpoints[1], endpoints[0]]
+    if VAJRA_HF_BACKUP_URL.strip():
+        endpoints.append(("backup_space", VAJRA_HF_BACKUP_URL.strip(), 45, "standard", "VAJRA Backup Space"))
 
-    # 2. Resilient Fallback: 2 vCPU Space (VAJRA_v2) - 24/7 unlimited queries, 0 GPU quota
-    logger.info("ZeroGPU in standby or warming up; routing to 2 vCPU Space...")
-    res_vcpu = _query_single_space_endpoint(VAJRA_HF_SPACE_URL, full_prompt, headers, timeout=85)
-    if res_vcpu and res_vcpu.get("reply") and "[VAJRA_SYSTEM_BUSY_OVERFLOW]" in str(res_vcpu.get("reply")):
-        res_vcpu = {"reply": None, "rate_limited": False, "retry_after": 0, "error": "Both 2 vCPU and ZeroGPU spaces busy"}
-    if res_vcpu and res_vcpu.get("reply"):
-        if not res_vcpu.get("tier"):
-            res_vcpu["tier"] = "standard"
-        if not res_vcpu.get("model"):
-            res_vcpu["model"] = "AravKataria/vajra-lora (7B 2 vCPU)"
-        if not context_files:
-            _backend_query_cache[cache_key] = (now, res_vcpu["reply"])
-        return res_vcpu
+    last_rate_limited: Optional[Dict[str, Any]] = None
+    for net_name, base_url, ep_timeout, default_tier, default_model in endpoints:
+        res = _query_single_space_endpoint(base_url, full_prompt, headers, timeout=ep_timeout)
+        if _is_valid_space_reply(res):
+            if not res.get("tier"):
+                res["tier"] = default_tier
+            if not res.get("model"):
+                res["model"] = default_model
+            if not context_files:
+                _backend_query_cache[cache_key] = (now, res["reply"])
+            return res
+        if res and res.get("rate_limited") and last_rate_limited is None:
+            last_rate_limited = res
+        logger.info(f"HF Space '{net_name}' unavailable or busy; failing over to next backup net...")
 
-    if res_gpu and res_gpu.get("rate_limited"):
-        return res_gpu
-    if res_vcpu and res_vcpu.get("rate_limited"):
-        return res_vcpu
+    if last_rate_limited is not None:
+        return last_rate_limited
 
-    return {"reply": None, "rate_limited": False, "retry_after": 0, "error": "Both 2 vCPU and ZeroGPU spaces unresponsive"}
+    return {"reply": None, "rate_limited": False, "retry_after": 0, "error": "All HF Spaces unresponsive"}
 
 
 class ChatRequest(BaseModel):
@@ -930,8 +1035,11 @@ async def chat_api(req: ChatRequest, request: Request):
                 "source": "ultra-lite-model",
             })
 
-    # 1. Query live Fine-Tuned Model (AravKataria/vajra-lora) running on HF Spaces
-    model_res = await asyncio.to_thread(query_vajra_fine_tuned_model, prompt_clean, req.files, hf_token)
+    # 1. Query live Fine-Tuned Model (2 vCPU Primary -> ZeroGPU Backup -> 3rd Backup Net)
+    prefer_gpu = (tier == ModelTier.MAX and req.model == ModelTier.MAX.value)
+    model_res = await asyncio.to_thread(
+        query_vajra_fine_tuned_model, prompt_clean, req.files, hf_token, 45, prefer_gpu
+    )
     if model_res and model_res.get("reply"):
         tier_val = model_res.get("tier") or tier.value
         model_name = model_res.get("model") or "AravKataria/vajra-lora (Fine-Tuned Qwen2.5-Coder-7B)"
@@ -944,21 +1052,23 @@ async def chat_api(req: ChatRequest, request: Request):
             "source": "fine-tuned-model",
         })
 
+    # 3rd Backup Net: Ultra-Lite / HF Serverless Router -> Local Ollama when HF Spaces are busy/unavailable
+    ultra_engine = get_ultra_lite_engine()
+    emergency_reply = await asyncio.to_thread(ultra_engine.generate, prompt_clean, 1024, hf_token)
+    if not emergency_reply:
+        emergency_reply = await asyncio.to_thread(_query_local_ollama_fallback, prompt_clean)
+    if emergency_reply:
+        return JSONResponse({
+            "success": True,
+            "reply": emergency_reply,
+            "model": "VAJRA-Backup-Net (Ultra-Lite / Local Fallback)",
+            "tier": "backup_net",
+            "shield": "Quota-Protection Active",
+            "source": "backup-net-fallback",
+        })
+
     # If the upstream inference engine is rate limited or GPU quota exhausted:
     if model_res and model_res.get("rate_limited"):
-        # Attempt emergency Ultra-Lite fallback so user receives an answer instead of being blocked
-        ultra_engine = get_ultra_lite_engine()
-        emergency_reply = await asyncio.to_thread(ultra_engine.generate, prompt_clean)
-        if emergency_reply:
-            return JSONResponse({
-                "success": True,
-                "reply": emergency_reply,
-                "model": "VAJRA-Ultra-Lite (Automatic Quota Fallback)",
-                "tier": "ultra_lite_fallback",
-                "shield": "Quota-Protection Active",
-                "source": "ultra-lite-fallback",
-            })
-
         retry_sec = min(model_res.get("retry_after") or 30, 30)
 
         return JSONResponse({
@@ -1444,30 +1554,60 @@ def execute_analysis_pipeline(
             cached_result = cache.get(cache_key)
             if cached_result is not None:
                 _update_progress(workspace_id, "complete", "Retrieved verified analysis from cache", 100)
+                obs.increment("vajra_pipeline_cache_hits_total")
+                obs.increment("vajra_pipeline_runs_total", labels={"cached": "true"})
                 cached_copy = dict(cached_result)
                 cached_copy["cached"] = True
                 return cached_copy
 
-        # Stage 1: Static AST Analysis
-        _update_progress(workspace_id, "static_analysis", "Static AST analysis in progress", 25)
-        initial_findings = scan_workspace(workspace_path)
-        initial_summary = summarize_findings(initial_findings)
-        initial_finding_dicts = [f.to_dict() for f in initial_findings]
+        obs.increment("vajra_pipeline_runs_total", labels={"cached": "false"})
+        pipeline_trace_id = uuid.uuid4().hex
 
-        # Stage 2: Evidence Aggregation
-        _update_progress(workspace_id, "evidence", "Collecting and normalizing AST evidence", 40)
-        evidence = build_evidence(initial_findings, repository=workspace_id)
+        with trace_span("pipeline.execute", stage="pipeline", workspace_id=workspace_id, trace_id=pipeline_trace_id) as root_span:
+            # Stage 1: Static AST Analysis
+            _update_progress(workspace_id, "static_analysis", "Static AST analysis in progress", 25)
+            with trace_span(
+                "pipeline.static_analysis",
+                stage="static_analysis",
+                workspace_id=workspace_id,
+                trace_id=pipeline_trace_id,
+                parent_span_id=root_span.span_id,
+            ) as span:
+                initial_findings = scan_workspace(workspace_path)
+                initial_summary = summarize_findings(initial_findings)
+                initial_finding_dicts = [f.to_dict() for f in initial_findings]
+                span.attributes["findings_count"] = len(initial_findings)
+            obs.increment("vajra_findings_detected_total", value=len(initial_findings))
 
-        current_analyst = analyst if analyst is not None else model_manager.analyst
-        current_repairer = repairer if repairer is not None else model_manager.repairer
-        current_verifier = verifier if verifier is not None else model_manager.verifier
+            # Stage 2: Evidence Aggregation
+            _update_progress(workspace_id, "evidence", "Collecting and normalizing AST evidence", 40)
+            with trace_span(
+                "pipeline.evidence",
+                stage="evidence",
+                workspace_id=workspace_id,
+                trace_id=pipeline_trace_id,
+                parent_span_id=root_span.span_id,
+            ) as span:
+                evidence = build_evidence(initial_findings, repository=workspace_id)
+                span.attributes["evidence_count"] = len(evidence)
 
-        # Stage 3: Model 1 Security Analyst Evaluation
-        _update_progress(workspace_id, "ai_analyst", "Model 1 (Security Analyst) triage active", 55)
-        if current_analyst is model_manager.analyst:
-            assessments = model_manager.analyze_all(evidence)
-        else:
-            assessments = current_analyst.analyze_all(evidence)
+            current_analyst = analyst if analyst is not None else model_manager.analyst
+            current_repairer = repairer if repairer is not None else model_manager.repairer
+            current_verifier = verifier if verifier is not None else model_manager.verifier
+
+            # Stage 3: Model 1 Security Analyst Evaluation
+            _update_progress(workspace_id, "ai_analyst", "Model 1 (Security Analyst) triage active", 55)
+            with trace_span(
+                "pipeline.ai_analyst",
+                stage="ai_analyst",
+                workspace_id=workspace_id,
+                trace_id=pipeline_trace_id,
+                parent_span_id=root_span.span_id,
+            ):
+                if current_analyst is model_manager.analyst:
+                    assessments = model_manager.analyze_all(evidence)
+                else:
+                    assessments = current_analyst.analyze_all(evidence)
 
         # Stage 4: Decision Engine
         _update_progress(workspace_id, "decision", "Evaluating Decision Engine routes", 70)
@@ -1850,6 +1990,77 @@ def delete_workspace(
     try:
         repo.delete_workspace(workspace_path)
         _last_reports.pop(workspace_id, None)
+        cache.invalidate_workspace(workspace_id)
         return {"status": "deleted", "workspace_id": workspace_id}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to delete workspace: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Observability & Evals Endpoints
+# ---------------------------------------------------------------------------
+
+class EvalRunRequest(BaseModel):
+    suite: str = Field(default="all", pattern="^(all|repair|router)$")
+
+
+@app.get("/api/observability/metrics")
+def get_observability_metrics():
+    """Return JSON snapshot of VAJRA counters, gauges, and latency histograms."""
+    return obs.snapshot()
+
+
+@app.get("/api/observability/metrics/prometheus")
+def get_observability_prometheus():
+    """Return Prometheus text-format metrics exposition."""
+    return Response(content=obs.export_prometheus(), media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/api/observability/traces")
+def get_observability_traces(
+    workspace_id: Optional[str] = None,
+    stage: Optional[str] = None,
+    limit: int = 50,
+):
+    """Return recent trace spans, optionally filtered by workspace_id or stage."""
+    clamped_limit = max(1, min(limit, 500))
+    traces = obs.get_traces(workspace_id=workspace_id, stage=stage, limit=clamped_limit)
+    return {"count": len(traces), "traces": traces}
+
+
+@app.get("/api/observability/logs")
+def get_observability_logs(
+    level: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+    limit: int = 100,
+):
+    """Return recent structured JSON log events."""
+    clamped_limit = max(1, min(limit, 500))
+    logs = obs.get_logs(level=level, workspace_id=workspace_id, limit=clamped_limit)
+    return {"count": len(logs), "logs": logs}
+
+
+@app.post("/api/evals/run")
+def run_eval_suite(payload: Optional[EvalRunRequest] = None):
+    """Execute VAJRA evaluation suite ('all', 'repair', or 'router') and record the report."""
+    suite = payload.suite if payload is not None else "all"
+    report = run_all_evals(suite=suite)
+    report_dict = report.to_dict()
+    with _eval_lock:
+        _eval_history.append(report_dict)
+        if len(_eval_history) > 25:
+            del _eval_history[:-25]
+    return report_dict
+
+
+@app.get("/api/evals/latest")
+def get_latest_evals(limit: int = 5):
+    """Return the most recent evaluation reports."""
+    clamped_limit = max(1, min(limit, 25))
+    with _eval_lock:
+        recent = list(reversed(_eval_history[-clamped_limit:]))
+    return {
+        "count": len(recent),
+        "latest": recent[0] if recent else None,
+        "history": recent,
+    }
