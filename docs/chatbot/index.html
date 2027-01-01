@@ -5884,7 +5884,7 @@
     }
 
     async function _executeSingleHfSpaceQuery(hfEndpoint, fullPrompt, directHeaders, streamTimeoutMs, onToken, firstTokenTimeoutMs, activeReqId) {
-      var sTimeout = streamTimeoutMs || 45000;
+      var sTimeout = streamTimeoutMs || 120000;
       var isZeroGpu = (hfEndpoint.indexOf("vajra.hf.space") !== -1 && hfEndpoint.indexOf("vajra-v2") === -1);
       var reqId = activeReqId || activeInferenceRequestId || generateInferenceRequestId();
       var sessionHeaders = Object.assign({}, directHeaders || {});
@@ -6283,7 +6283,7 @@
             VAJRA_HF_SPACE_URL.replace(/\/$/, ""),
             fullPrompt,
             directHeaders,
-            65000,
+            120000,
             function(chunk) {
               if (chunk && chunk.indexOf("[VAJRA_SYSTEM_BUSY_OVERFLOW]") === -1) {
                 vcpuTokensReceived = true;
@@ -6352,7 +6352,7 @@
               VAJRA_HF_ZEROGPU_URL.replace(/\/$/, ""),
               fullPrompt,
               directHeaders,
-              30000,
+              60000,
               function(chunk) {
                 if (onToken && chunk && chunk.trim().length > 0) onToken(chunk, "VAJRA BURST [7B ZeroGPU]");
               },
