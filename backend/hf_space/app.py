@@ -1058,16 +1058,16 @@ def generate_vajra_reply(
             return scrub_output_secrets(lite_reply), "Qwen2.5-Coder-0.5B-Instruct (2 vCPU)", "rapid_lite"
 
     # 3. Dynamic Concurrency & Lock Arbitration
-    cpu_busy = inference_lock.locked()
-    if decision and VajraAutoRouter is not None:
-        target_tier = VajraAutoRouter.resolve_compute_tier(decision, cpu_busy=cpu_busy)
-        if target_tier == ComputeTier.ZEROGPU_BURST:
-            print(" [VAJRA AutoRouter] 2 vCPU busy -> AutoRouter preemptively dispatches to ZeroGPU Burst!")
-            return "[VAJRA_SYSTEM_BUSY_OVERFLOW]", "VAJRA-ZeroGPU-Burst", "overflow"
-
     acquired = inference_lock.acquire(blocking=True, timeout=2.0)
     if not acquired:
-        print(" [VAJRA v2] 2 vCPU busy with another task -> Overflowing to ZeroGPU!")
+        print(" [VAJRA v2] 2 vCPU busy with another task -> trying Ultra-Lite CPU fallback before ZeroGPU overflow...")
+        draft_in = f"{web_context}\n\n{clean_prompt}" if web_context else clean_prompt
+        lite_reply = generate_ultra_lite_reply(draft_in, context_files)
+        if lite_reply:
+            if web_sources:
+                lite_reply = ensure_citations_in_reply(lite_reply, web_sources)
+            return scrub_output_secrets(lite_reply), "Qwen2.5-Coder-0.5B-Instruct (2 vCPU Busy Fallback)", "standard"
+        print(" [VAJRA v2] Overflowing to ZeroGPU!")
         return "[VAJRA_SYSTEM_BUSY_OVERFLOW]", "VAJRA-ZeroGPU-Burst", "overflow"
 
     try:

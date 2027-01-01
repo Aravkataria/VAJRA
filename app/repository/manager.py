@@ -122,11 +122,10 @@ class RepositoryManager:
                     if member.file_size > MAX_FILE_SIZE_BYTES:
                         raise ValueError(f"File '{member.filename}' exceeds per-file size limit ({member.file_size} bytes).")
 
-                    total_extracted_bytes += member.file_size
-                    if total_extracted_bytes > MAX_EXTRACTED_TOTAL_BYTES:
-                        raise ValueError(
-                            f"ZIP decompressed size exceeds safety limit ({total_extracted_bytes} bytes > {MAX_EXTRACTED_TOTAL_BYTES} bytes)."
-                        )
+                    # Reject symlinks inside ZIP archives to prevent symlink-based traversal
+                    unix_mode = (member.external_attr >> 16) & 0o170000
+                    if unix_mode == 0o120000:
+                        raise ValueError(f"Unsafe ZIP symlink detected: {member.filename}")
 
                     member_path = Path(member.filename)
                     if member_path.is_absolute() or member_path.drive:
@@ -146,9 +145,24 @@ class RepositoryManager:
 
                     destination.parent.mkdir(parents=True, exist_ok=True)
 
+                    file_bytes = 0
                     with archive.open(member, "r") as source:
                         with open(destination, "wb") as target:
-                            shutil.copyfileobj(source, target)
+                            while True:
+                                chunk = source.read(65536)
+                                if not chunk:
+                                    break
+                                file_bytes += len(chunk)
+                                total_extracted_bytes += len(chunk)
+                                if file_bytes > MAX_FILE_SIZE_BYTES:
+                                    raise ValueError(
+                                        f"File '{member.filename}' actual decompressed size exceeds per-file limit ({MAX_FILE_SIZE_BYTES} bytes)."
+                                    )
+                                if total_extracted_bytes > MAX_EXTRACTED_TOTAL_BYTES:
+                                    raise ValueError(
+                                        f"ZIP decompressed size exceeds safety limit ({total_extracted_bytes} bytes > {MAX_EXTRACTED_TOTAL_BYTES} bytes)."
+                                    )
+                                target.write(chunk)
 
         except Exception:
             shutil.rmtree(workspace_path, ignore_errors=True)

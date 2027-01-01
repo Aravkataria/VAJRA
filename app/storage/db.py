@@ -7,6 +7,7 @@ SQLite storage and Failure Memory for VAJRA.
 import json
 import os
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -27,7 +28,7 @@ class Database:
         self._init_schema()
 
     def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -224,10 +225,13 @@ class Database:
 
 
 _default_db: Optional[Database] = None
+_db_lock = threading.Lock()
 
 
 def get_db() -> Database:
     global _default_db
     if _default_db is None:
-        _default_db = Database()
+        with _db_lock:
+            if _default_db is None:
+                _default_db = Database()
     return _default_db
