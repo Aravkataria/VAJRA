@@ -783,48 +783,90 @@ async def chat_endpoint(req: ChatRequest, request: Request):
         messages.append({"role": "user", "content": prompt_to_run})
         
         target_model = req.model or cfg["model"]
-        payload = json.dumps({
-            "model": target_model,
-            "messages": messages,
-            "temperature": req.temperature or 0.2,
-            "max_tokens": req.max_tokens or 4096
-        }).encode("utf-8")
-        
         t_call_start = time.perf_counter()
         try:
-            http_req = urllib.request.Request(
-                cfg["endpoint"],
-                data=payload,
-                headers=cfg["headers"],
-                method="POST"
-            )
-            with urllib.request.urlopen(http_req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                content = scrub_output_secrets(data["choices"][0]["message"]["content"])
-                if not is_safe and reason == "defensive_reframe" and not content.startswith(DEFENSIVE_REFRAME_MALWARE):
-                    content = DEFENSIVE_REFRAME_MALWARE + content
-                if web_sources:
-                    content = ensure_citations_in_reply(content, web_sources)
-                
-                resp_payload = {
-                    "success": True,
-                    "reply": content,
-                    "provider": cfg["provider"],
+            def _call_upstream(req_messages, req_max_tokens):
+                req_payload = json.dumps({
                     "model": target_model,
-                    "sources": web_sources,
-                    "session_id": session_id,
-                    "request_id": request_id,
-                    "security": "Zero-Retention & Cryptographic Session Isolation Verified",
-                    "bypassed_finder": not is_finder_intent(req.prompt)
-                }
-                if decision and VajraAutoRouter is not None:
-                    resp_payload["telemetry"] = VajraAutoRouter.format_telemetry(
-                        decision,
-                        target_model,
-                        (time.perf_counter() - t_call_start) * 1000,
-                        len(web_sources)
-                    )
-                return JSONResponse(resp_payload, headers=resp_headers)
+                    "messages": req_messages,
+                    "temperature": req.temperature or 0.2,
+                    "max_tokens": req_max_tokens,
+                }).encode("utf-8")
+                http_req = urllib.request.Request(
+                    cfg["endpoint"],
+                    data=req_payload,
+                    headers=cfg["headers"],
+                    method="POST"
+                )
+                with urllib.request.urlopen(http_req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    choice = data["choices"][0]
+                    return choice["message"]["content"], choice.get("finish_reason")
+
+            def _dedupe_tail_head(existing: str, addition: str, max_overlap: int = 80) -> str:
+                limit = min(len(existing), len(addition), max_overlap)
+                for size in range(limit, 4, -1):
+                    if existing.endswith(addition[:size]):
+                        return addition[size:]
+                return addition
+
+            max_tok = req.max_tokens or 4096
+            raw_content = ""
+            working_messages = list(messages)
+            for _attempt in range(3):
+                try:
+                    part, finish_reason = _call_upstream(working_messages, max_tok)
+                except Exception as cont_err:
+                    if _attempt > 0 and raw_content:
+                        print(f"[WARN] Continuation attempt {_attempt} stopped early: {cont_err}")
+                        break
+                    raise
+                part = (part or "").strip()
+                if not part:
+                    break
+                if raw_content:
+                    trimmed = _dedupe_tail_head(raw_content, part)
+                    if not trimmed.strip():
+                        break
+                    sep = "" if (raw_content.endswith((" ", "\n")) or trimmed.startswith((" ", "\n", ".", ",", ";", ":", ")", "]", "}"))) else " "
+                    raw_content = f"{raw_content}{sep}{trimmed}"
+                else:
+                    raw_content = part
+                if finish_reason != "length":
+                    break
+                working_messages = list(messages) + [
+                    {"role": "assistant", "content": raw_content},
+                    {"role": "user", "content": "Continue your previous response from the exact character where you stopped. Do not repeat anything you already wrote."},
+                ]
+
+            if raw_content and raw_content.count("```") % 2 != 0:
+                raw_content += "\n```"
+
+            content = scrub_output_secrets(raw_content)
+            if not is_safe and reason == "defensive_reframe" and not content.startswith(DEFENSIVE_REFRAME_MALWARE):
+                content = DEFENSIVE_REFRAME_MALWARE + content
+            if web_sources:
+                content = ensure_citations_in_reply(content, web_sources)
+
+            resp_payload = {
+                "success": True,
+                "reply": content,
+                "provider": cfg["provider"],
+                "model": target_model,
+                "sources": web_sources,
+                "session_id": session_id,
+                "request_id": request_id,
+                "security": "Zero-Retention & Cryptographic Session Isolation Verified",
+                "bypassed_finder": not is_finder_intent(req.prompt)
+            }
+            if decision and VajraAutoRouter is not None:
+                resp_payload["telemetry"] = VajraAutoRouter.format_telemetry(
+                    decision,
+                    target_model,
+                    (time.perf_counter() - t_call_start) * 1000,
+                    len(web_sources)
+                )
+            return JSONResponse(resp_payload, headers=resp_headers)
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 retry_header = e.headers.get("Retry-After")
