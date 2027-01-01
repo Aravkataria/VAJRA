@@ -578,18 +578,17 @@ def generate_ultra_lite_reply(prompt: str, context_files: Optional[Dict[str, str
             with torch.inference_mode():
                 ids = m.generate(
                     **inputs,
-                    max_new_tokens=180,
+                    max_new_tokens=768,
                     do_sample=False,
+                    repetition_penalty=1.08,
                     eos_token_id=tok.eos_token_id,
                     pad_token_id=tok.eos_token_id
                 )
             in_len = inputs.input_ids.shape[1]
             res = tok.decode(ids[0, in_len:], skip_special_tokens=True).strip()
             del inputs, ids
-            if res and not res.endswith(('.', '!', '?')):
-                last_p = max(res.rfind('.'), res.rfind('!'), res.rfind('?'))
-                if last_p > 20:
-                    res = res[:last_p + 1].strip()
+            if res and res.count("```") % 2 != 0:
+                res += "\n```"
             if res:
                 return scrub_output_secrets(res)
     except Exception as e:
@@ -1088,18 +1087,53 @@ def generate_vajra_reply(
                     prompt_msgs.append({"role": "system", "content": f"Workspace Files:\n{summary_text}"})
             prompt_msgs.append({"role": "user", "content": clean_prompt})
 
-            output = llm.create_chat_completion(
-                messages=prompt_msgs,
-                max_tokens=512,
-                temperature=0.25,
-                top_p=0.9,
-                repeat_penalty=1.15,
-                stop=["<|im_end|>", "<|im_start|>", "<|endoftext|>", "\nUser:", "\n\nUser:"]
-            )
-            raw_reply = output["choices"][0]["message"]["content"].strip()
-            for marker in ["<|im_end|>", "<|im_start|>", "\nUser:", "\n\nUser:"]:
-                if marker in raw_reply:
-                    raw_reply = raw_reply.split(marker)[0].strip()
+            stop_markers = ["<|im_end|>", "<|im_start|>", "<|endoftext|>", "\nUser:", "\n\nUser:"]
+            raw_reply = ""
+            working_msgs = list(prompt_msgs)
+            for _attempt in range(3):
+                try:
+                    output = llm.create_chat_completion(
+                        messages=working_msgs,
+                        max_tokens=768,
+                        temperature=0.25,
+                        top_p=0.9,
+                        repeat_penalty=1.15,
+                        stop=stop_markers
+                    )
+                except Exception as cont_err:
+                    if _attempt > 0 and raw_reply:
+                        print(f"[WARN] GGUF continuation attempt {_attempt} stopped early: {cont_err}")
+                        break
+                    raise
+                choice = output["choices"][0]
+                part = choice["message"]["content"].strip()
+                finish_reason = choice.get("finish_reason")
+                for marker in stop_markers:
+                    if marker in part:
+                        part = part.split(marker)[0].strip()
+                if not part:
+                    break
+                if raw_reply:
+                    limit = min(len(raw_reply), len(part), 80)
+                    trimmed = part
+                    for size in range(limit, 4, -1):
+                        if raw_reply.endswith(part[:size]):
+                            trimmed = part[size:]
+                            break
+                    if not trimmed.strip():
+                        break
+                    sep = "" if (raw_reply.endswith((" ", "\n")) or trimmed.startswith((" ", "\n", ".", ",", ";", ":", ")", "]", "}"))) else " "
+                    raw_reply = f"{raw_reply}{sep}{trimmed}"
+                else:
+                    raw_reply = part
+                if finish_reason != "length":
+                    break
+                working_msgs = list(prompt_msgs) + [
+                    {"role": "assistant", "content": raw_reply},
+                    {"role": "user", "content": "Continue your previous response from the exact character where you stopped. Do not repeat anything you already wrote."}
+                ]
+            if raw_reply and raw_reply.count("```") % 2 != 0:
+                raw_reply += "\n```"
             if not is_safe and reason == "defensive_reframe" and not raw_reply.startswith(DEFENSIVE_REFRAME_MALWARE):
                 raw_reply = DEFENSIVE_REFRAME_MALWARE + raw_reply
             if web_sources:
@@ -1136,7 +1170,7 @@ def generate_vajra_reply(
                         sys_r += f"\n\n{web_context}"
                     payload = json.dumps({
                         "inputs": f"<|im_start|>system\n{sys_r}<|im_end|>\n<|im_start|>user\n{clean_prompt}<|im_end|>\n<|im_start|>assistant\n",
-                        "parameters": {"max_new_tokens": 280, "temperature": 0.2, "return_full_text": False}
+                        "parameters": {"max_new_tokens": 768, "temperature": 0.2, "return_full_text": False}
                     }).encode("utf-8")
                     req = urllib.request.Request(api_url, data=payload, headers=headers, method="POST")
                     with urllib.request.urlopen(req, timeout=20) as response:
@@ -1174,7 +1208,7 @@ def generate_vajra_reply(
         with torch.no_grad():
             generated_ids = model.generate(
                 **model_inputs,
-                max_new_tokens=190,
+                max_new_tokens=768,
                 temperature=0.2,
                 top_p=0.9,
                 repetition_penalty=1.1,
@@ -1253,40 +1287,52 @@ def gradio_generate(prompt: str):
                 {"role": "user", "content": clean_prompt}
             ]
             accumulated = ""
+            stop_markers = ["<|im_end|>", "<|im_start|>", "<|endoftext|>", "\nUser:", "\n\nUser:"]
+            working_msgs = list(prompt_msgs)
             try:
-                for chunk in llm.create_chat_completion(
-                    messages=prompt_msgs,
-                    max_tokens=512,
-                    temperature=0.25,
-                    top_p=0.9,
-                    repeat_penalty=1.15,
-                    stop=["<|im_end|>", "<|im_start|>", "<|endoftext|>", "\nUser:", "\n\nUser:"],
-                    stream=True
-                ):
-                    try:
-                        choices = chunk.get("choices") if isinstance(chunk, dict) else None
-                        if choices and len(choices) > 0:
-                            delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
-                            if delta and isinstance(delta, dict):
-                                content = delta.get("content")
-                                if content:
-                                    accumulated += content
-                                    # Break immediately if end markers appear to prevent looping
-                                    if any(m in accumulated for m in ["<|im_end|>", "<|im_start|>", "\nUser:", "\n\nUser:"]):
-                                        for m in ["<|im_end|>", "<|im_start|>", "\nUser:", "\n\nUser:"]:
-                                            if m in accumulated:
-                                                accumulated = accumulated.split(m)[0].strip()
-                                        if web_sources:
-                                            accumulated = ensure_citations_in_reply(accumulated, web_sources)
+                for _attempt in range(3):
+                    last_finish_reason = None
+                    hit_marker = False
+                    for chunk in llm.create_chat_completion(
+                        messages=working_msgs,
+                        max_tokens=768,
+                        temperature=0.25,
+                        top_p=0.9,
+                        repeat_penalty=1.15,
+                        stop=stop_markers,
+                        stream=True
+                    ):
+                        try:
+                            choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                            if choices and len(choices) > 0:
+                                if isinstance(choices[0], dict) and choices[0].get("finish_reason"):
+                                    last_finish_reason = choices[0].get("finish_reason")
+                                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                                if delta and isinstance(delta, dict):
+                                    content = delta.get("content")
+                                    if content:
+                                        accumulated += content
+                                        if any(m in accumulated for m in stop_markers):
+                                            for m in stop_markers:
+                                                if m in accumulated:
+                                                    accumulated = accumulated.split(m)[0].strip()
+                                            hit_marker = True
+                                            break
                                         yield scrub_output_secrets(accumulated)
-                                        return
-                                    yield scrub_output_secrets(accumulated)
-                    except Exception as chunk_parse_err:
-                        pass
+                        except Exception:
+                            pass
+                    if hit_marker or last_finish_reason != "length":
+                        break
+                    working_msgs = list(prompt_msgs) + [
+                        {"role": "assistant", "content": accumulated},
+                        {"role": "user", "content": "Continue your previous response from the exact character where you stopped. Do not repeat anything you already wrote."}
+                    ]
             except Exception as stream_err:
                 print(f"[WARN] GGUF stream=True note: {stream_err}")
 
             if accumulated:
+                if accumulated.count("```") % 2 != 0:
+                    accumulated += "\n```"
                 if web_sources:
                     accumulated = ensure_citations_in_reply(accumulated, web_sources)
                 yield scrub_output_secrets(accumulated)
@@ -1296,17 +1342,19 @@ def gradio_generate(prompt: str):
             try:
                 direct_out = llm.create_chat_completion(
                     messages=prompt_msgs,
-                    max_tokens=512,
+                    max_tokens=768,
                     temperature=0.25,
                     top_p=0.9,
                     repeat_penalty=1.15,
-                    stop=["<|im_end|>", "<|im_start|>", "<|endoftext|>", "\nUser:", "\n\nUser:"]
+                    stop=stop_markers
                 )
                 direct_reply = direct_out["choices"][0]["message"]["content"].strip()
-                for m in ["<|im_end|>", "<|im_start|>", "\nUser:", "\n\nUser:"]:
+                for m in stop_markers:
                     if m in direct_reply:
                         direct_reply = direct_reply.split(m)[0].strip()
                 if direct_reply:
+                    if direct_reply.count("```") % 2 != 0:
+                        direct_reply += "\n```"
                     if web_sources:
                         direct_reply = ensure_citations_in_reply(direct_reply, web_sources)
                     yield scrub_output_secrets(direct_reply)
@@ -1374,7 +1422,7 @@ def gradio_generate(prompt: str):
         gen_kwargs = dict(
             **model_inputs,
             streamer=streamer,
-            max_new_tokens=190,
+            max_new_tokens=768,
             temperature=0.2,
             top_p=0.9,
             repetition_penalty=1.1,
